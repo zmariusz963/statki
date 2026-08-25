@@ -18,9 +18,30 @@ const MIME = {
 const SHIP_SIZES = [4, 3, 3, 2, 2, 2, 1, 1, 1, 1];
 const BOARD_SIZE = 10;
 
+// Resolves a request URL to a file inside public/, or null if it points anywhere
+// else. Query strings are dropped (so cache-busting URLs like /app.js?v=2 work)
+// and traversal like /../server.js can no longer escape the public directory.
+function resolvePublicFile(requestUrl) {
+  let pathname;
+  try {
+    pathname = decodeURIComponent(new URL(requestUrl, 'http://localhost').pathname);
+  } catch {
+    return null;
+  }
+  if (pathname.includes('\0')) return null;
+  const relative = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
+  const filePath = path.resolve(PUBLIC_DIR, relative);
+  if (filePath !== PUBLIC_DIR && !filePath.startsWith(PUBLIC_DIR + path.sep)) return null;
+  return filePath;
+}
+
 const server = http.createServer((req, res) => {
-  let filePath = req.url === '/' ? '/index.html' : req.url;
-  filePath = path.join(PUBLIC_DIR, filePath);
+  const filePath = resolvePublicFile(req.url);
+  if (!filePath) {
+    res.writeHead(403);
+    res.end('Forbidden');
+    return;
+  }
   const ext = path.extname(filePath);
 
   fs.readFile(filePath, (err, data) => {
@@ -296,12 +317,47 @@ function maybeStartGame(room) {
   scheduleAIShot(room);
 }
 
+const HEARTBEAT_MS = 30000;
+const ROOM_IDLE_MS = 2 * 60 * 60 * 1000;
+
+function dropRoom(code) {
+  const room = rooms.get(code);
+  if (!room) return;
+  if (room.aiTimer) clearTimeout(room.aiTimer);
+  room.aiTimer = null;
+  rooms.delete(code);
+}
+
+// A phone that loses signal leaves a half-open socket: no 'close' fires, so the room
+// (and its fleets) would sit in memory forever. Ping every client and drop the ones
+// that stop answering, then sweep rooms nobody has touched in hours.
+const heartbeat = setInterval(() => {
+  wss.clients.forEach(ws => {
+    if (ws.isAlive === false) {
+      ws.terminate();
+      return;
+    }
+    ws.isAlive = false;
+    ws.ping();
+  });
+
+  const now = Date.now();
+  rooms.forEach((room, code) => {
+    const hasPlayers = [...room.seats.A, ...room.seats.B].some(Boolean);
+    if (!hasPlayers || now - room.lastActivity > ROOM_IDLE_MS) dropRoom(code);
+  });
+}, HEARTBEAT_MS);
+heartbeat.unref();
+
 wss.on('connection', (ws) => {
   ws.roomCode = null;
   ws.side = null;
   ws.seatIndex = null;
+  ws.isAlive = true;
+  ws.on('pong', () => { ws.isAlive = true; });
 
   ws.on('message', (raw) => {
+    ws.isAlive = true;
     let msg;
     try {
       msg = JSON.parse(raw);
@@ -337,6 +393,7 @@ wss.on('connection', (ws) => {
         turn: 'A',
         started: false,
         gameOver: false,
+        lastActivity: Date.now(),
       };
       if (aiSide) room.ships[aiSide] = randomAIShips();
       room.seats.A[0] = ws;
@@ -369,6 +426,7 @@ wss.on('connection', (ws) => {
         return;
       }
       room.seats[side][seatIndex] = ws;
+      room.lastActivity = Date.now();
       ws.roomCode = msg.code;
       ws.side = side;
       ws.seatIndex = seatIndex;
@@ -380,6 +438,7 @@ wss.on('connection', (ws) => {
 
     const room = rooms.get(ws.roomCode);
     if (!room) return;
+    room.lastActivity = Date.now();
     const mySide = ws.side;
 
     // Bulk placement: used ONLY by sides with exactly 1 human seat (1v1, 1vAI's human side).
@@ -466,9 +525,7 @@ wss.on('connection', (ws) => {
     // player can rejoin with the same room code. Only drop the room once nobody is left.
     const stillConnected = [...room.seats.A, ...room.seats.B].some(Boolean);
     if (!stillConnected) {
-      if (room.aiTimer) clearTimeout(room.aiTimer);
-      room.aiTimer = null;
-      rooms.delete(ws.roomCode);
+      dropRoom(ws.roomCode);
       return;
     }
     broadcastRoom(room, { type: 'opponent_left' });
