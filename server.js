@@ -209,6 +209,49 @@ function seatCounts(room) {
   };
 }
 
+// What one side's board looks like right now: every cell that has been shot at,
+// plus the ships already sunk there. Only cells the shooter has uncovered are
+// included, so this never leaks the position of an intact enemy ship.
+function boardSnapshot(room, side) {
+  const ships = room.ships[side] || [];
+  const hits = room.hits[side];
+  const sunkShips = ships.filter(ship => ship.cells.every(([x, y]) => hits.has(`${x},${y}`)));
+  const sunkCells = new Set(sunkShips.flatMap(ship => ship.cells.map(([x, y]) => `${x},${y}`)));
+  const shipCells = new Set(ships.flatMap(ship => ship.cells.map(([x, y]) => `${x},${y}`)));
+
+  const cells = {};
+  hits.forEach(key => {
+    cells[key] = sunkCells.has(key) ? 'sunk' : (shipCells.has(key) ? 'hit' : 'miss');
+  });
+  return { cells, sunkShips };
+}
+
+// Everything a returning player needs to be put back where they left off: a room kept
+// their seat open on disconnect, but until now rejoining restarted them at ship
+// placement with an empty board.
+function resumeState(room, side) {
+  const seatsForSide = side === 'A' ? room.seatsA : room.seatsB;
+  const partial = room.shipsPartial[side];
+  const inProgress = room.started || room.ready[side] || partial.length > 0;
+  if (!inProgress) return null;
+
+  return {
+    started: room.started,
+    gameOver: room.gameOver,
+    winnerSide: room.winnerSide,
+    turn: room.turn,
+    turnSeat: room.fireSeat[room.turn],
+    ready: room.ready[side],
+    ownShips: room.ready[side] ? room.ships[side] : null,
+    boards: { A: boardSnapshot(room, 'A'), B: boardSnapshot(room, 'B') },
+    teamPlacement: seatsForSide === 2 && !room.ready[side],
+    teamShips: seatsForSide === 2 ? partial.map(ship => ({ cells: ship.cells })) : [],
+    shipsPlaced: partial.length,
+    totalShips: SHIP_SIZES.length,
+    activeSeatIndex: room.placeTurn[side],
+  };
+}
+
 const AI_SHOT_DELAY_MS = 1200;
 
 // Applies one shot, tells the whole room about it and hands the turn over.
@@ -227,6 +270,7 @@ function resolveShot(room, shooterSide, x, y) {
   if (seatsForShooter === 2) room.fireSeat[shooterSide] = 1 - room.fireSeat[shooterSide];
   if (!allSunk) room.turn = target;
   room.gameOver = allSunk;
+  if (allSunk) room.winnerSide = shooterSide;
 
   const autoMissCells = [];
   if (sunk) {
@@ -393,6 +437,7 @@ wss.on('connection', (ws) => {
         turn: 'A',
         started: false,
         gameOver: false,
+        winnerSide: null,
         lastActivity: Date.now(),
       };
       if (aiSide) room.ships[aiSide] = randomAIShips();
@@ -414,7 +459,14 @@ wss.on('connection', (ws) => {
       }
       let side = null;
       let seatIndex = -1;
-      if (room.seats.A.includes(null)) {
+      // A reconnecting player asks for the seat they had. Taking any free seat would
+      // otherwise drop them onto the opposing side and hand them a foreign board.
+      const wantSide = msg.wantSide === 'A' || msg.wantSide === 'B' ? msg.wantSide : null;
+      const wantSeat = Number.isInteger(msg.wantSeat) ? msg.wantSeat : null;
+      if (wantSide && wantSeat !== null && room.seats[wantSide][wantSeat] === null) {
+        side = wantSide;
+        seatIndex = wantSeat;
+      } else if (room.seats.A.includes(null)) {
         side = 'A';
         seatIndex = room.seats.A.indexOf(null);
       } else if (room.seats.B.includes(null)) {
@@ -431,7 +483,19 @@ wss.on('connection', (ws) => {
       ws.side = side;
       ws.seatIndex = seatIndex;
       const { filledA, filledB } = seatCounts(room);
-      send(ws, { type: 'joined', code: msg.code, mode: room.mode, side, seatIndex, isLeader: seatIndex === 0, seatsA: room.seatsA, seatsB: room.seatsB, filledA, filledB });
+      send(ws, {
+        type: 'joined',
+        code: msg.code,
+        mode: room.mode,
+        side,
+        seatIndex,
+        isLeader: seatIndex === 0,
+        seatsA: room.seatsA,
+        seatsB: room.seatsB,
+        filledA,
+        filledB,
+        state: resumeState(room, side),
+      });
       broadcastRoom(room, { type: 'seat_update', filledA, filledB, seatsA: room.seatsA, seatsB: room.seatsB });
       return;
     }
