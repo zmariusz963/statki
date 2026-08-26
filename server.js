@@ -13,7 +13,21 @@ const MIME = {
   '.json': 'application/manifest+json',
   '.png': 'image/png',
   '.svg': 'image/svg+xml',
+  '.mp3': 'audio/mpeg',
 };
+
+// Large binary assets (audio, icons) rarely change and are the main bandwidth
+// drain when re-fetched on every visit, so they get a long cache lifetime.
+// sw.js must always be re-checked so PWA updates propagate; index.html short
+// so deploys are picked up promptly.
+function cacheControlFor(filePath) {
+  const base = path.basename(filePath);
+  if (base === 'sw.js') return 'no-cache';
+  if (base === 'index.html') return 'no-cache';
+  const ext = path.extname(filePath);
+  if (ext === '.mp3' || ext === '.png' || ext === '.svg') return 'public, max-age=2592000';
+  return 'public, max-age=3600';
+}
 
 const SHIP_SIZES = [4, 3, 3, 2, 2, 2, 1, 1, 1, 1];
 const BOARD_SIZE = 10;
@@ -29,7 +43,7 @@ const server = http.createServer((req, res) => {
       res.end('Not found');
       return;
     }
-    res.writeHead(200, { 'Content-Type': MIME[ext] || 'text/plain' });
+    res.writeHead(200, { 'Content-Type': MIME[ext] || 'text/plain', 'Cache-Control': cacheControlFor(filePath) });
     res.end(data);
   });
 });
