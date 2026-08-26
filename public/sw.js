@@ -1,4 +1,4 @@
-const CACHE_NAME = 'statki-v14';
+const CACHE_NAME = 'statki-v15';
 
 const CORE_ASSETS = [
   '/',
