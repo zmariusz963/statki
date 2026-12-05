@@ -32,9 +32,30 @@ function cacheControlFor(filePath) {
 const SHIP_SIZES = [4, 3, 3, 2, 2, 2, 1, 1, 1, 1];
 const BOARD_SIZE = 10;
 
+// Resolves a request URL to a file inside public/, or null if it points anywhere
+// else. Query strings are dropped (so cache-busting URLs like /app.js?v=2 work)
+// and traversal like /../server.js can no longer escape the public directory.
+function resolvePublicFile(requestUrl) {
+  let pathname;
+  try {
+    pathname = decodeURIComponent(new URL(requestUrl, 'http://localhost').pathname);
+  } catch {
+    return null;
+  }
+  if (pathname.includes('\0')) return null;
+  const relative = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
+  const filePath = path.resolve(PUBLIC_DIR, relative);
+  if (filePath !== PUBLIC_DIR && !filePath.startsWith(PUBLIC_DIR + path.sep)) return null;
+  return filePath;
+}
+
 const server = http.createServer((req, res) => {
-  let filePath = req.url === '/' ? '/index.html' : req.url;
-  filePath = path.join(PUBLIC_DIR, filePath);
+  const filePath = resolvePublicFile(req.url);
+  if (!filePath) {
+    res.writeHead(403);
+    res.end('Forbidden');
+    return;
+  }
   const ext = path.extname(filePath);
 
   fs.readFile(filePath, (err, data) => {
@@ -202,20 +223,199 @@ function seatCounts(room) {
   };
 }
 
+// What one side's board looks like right now: every cell that has been shot at,
+// plus the ships already sunk there. Only cells the shooter has uncovered are
+// included, so this never leaks the position of an intact enemy ship.
+function boardSnapshot(room, side) {
+  const ships = room.ships[side] || [];
+  const hits = room.hits[side];
+  const sunkShips = ships.filter(ship => ship.cells.every(([x, y]) => hits.has(`${x},${y}`)));
+  const sunkCells = new Set(sunkShips.flatMap(ship => ship.cells.map(([x, y]) => `${x},${y}`)));
+  const shipCells = new Set(ships.flatMap(ship => ship.cells.map(([x, y]) => `${x},${y}`)));
+
+  const cells = {};
+  hits.forEach(key => {
+    cells[key] = sunkCells.has(key) ? 'sunk' : (shipCells.has(key) ? 'hit' : 'miss');
+  });
+  return { cells, sunkShips };
+}
+
+// Everything a returning player needs to be put back where they left off: a room kept
+// their seat open on disconnect, but until now rejoining restarted them at ship
+// placement with an empty board.
+function resumeState(room, side) {
+  const seatsForSide = side === 'A' ? room.seatsA : room.seatsB;
+  const partial = room.shipsPartial[side];
+  const inProgress = room.started || room.ready[side] || partial.length > 0;
+  if (!inProgress) return null;
+
+  return {
+    started: room.started,
+    gameOver: room.gameOver,
+    winnerSide: room.winnerSide,
+    turn: room.turn,
+    turnSeat: room.fireSeat[room.turn],
+    ready: room.ready[side],
+    ownShips: room.ready[side] ? room.ships[side] : null,
+    boards: { A: boardSnapshot(room, 'A'), B: boardSnapshot(room, 'B') },
+    teamPlacement: seatsForSide === 2 && !room.ready[side],
+    teamShips: seatsForSide === 2 ? partial.map(ship => ({ cells: ship.cells })) : [],
+    shipsPlaced: partial.length,
+    totalShips: SHIP_SIZES.length,
+    activeSeatIndex: room.placeTurn[side],
+  };
+}
+
+const AI_SHOT_DELAY_MS = 1200;
+
+// Applies one shot, tells the whole room about it and hands the turn over.
+// Human shots and computer shots both go through here, so they obey identical rules.
+function resolveShot(room, shooterSide, x, y) {
+  const target = otherSide(shooterSide);
+  const seatsForShooter = shooterSide === 'A' ? room.seatsA : room.seatsB;
+
+  room.hits[target].add(`${x},${y}`);
+  const targetShips = room.ships[target];
+  const hitShip = targetShips.find(ship => ship.cells.some(([sx, sy]) => sx === x && sy === y));
+  const isHit = !!hitShip;
+  const sunk = isHit && hitShip.cells.every(([sx, sy]) => room.hits[target].has(`${sx},${sy}`));
+
+  const allSunk = checkAllSunk(targetShips, room.hits[target]);
+  if (seatsForShooter === 2) room.fireSeat[shooterSide] = 1 - room.fireSeat[shooterSide];
+  if (!allSunk) room.turn = target;
+  room.gameOver = allSunk;
+  if (allSunk) room.winnerSide = shooterSide;
+
+  const autoMissCells = [];
+  if (sunk) {
+    surroundingCells(hitShip.cells).forEach(([sx, sy]) => {
+      const k = `${sx},${sy}`;
+      if (!room.hits[target].has(k)) {
+        room.hits[target].add(k);
+        autoMissCells.push([sx, sy]);
+      }
+    });
+  }
+
+  broadcastRoom(room, {
+    type: 'fire_result',
+    shooterSide,
+    x, y,
+    hit: isHit,
+    sunk,
+    sunkCells: sunk ? hitShip.cells : null,
+    autoMissCells,
+    gameOver: allSunk,
+    winnerSide: allSunk ? shooterSide : null,
+    nextTurn: room.turn,
+    nextTurnSeat: room.fireSeat[room.turn],
+  });
+
+  if (!allSunk) scheduleAIShot(room);
+  return { hit: isHit, sunk, gameOver: allSunk };
+}
+
+// Hunt/target AI: chase the neighbours of a fresh hit first, otherwise shoot
+// at a random cell nobody has shot at yet. Mirrors the offline computer player.
+function aiPickTarget(room) {
+  const target = otherSide(room.aiSide);
+  const hits = room.hits[target];
+
+  while (room.aiQueue.length > 0) {
+    const [cx, cy] = room.aiQueue.shift();
+    if (!hits.has(`${cx},${cy}`)) return [cx, cy];
+  }
+
+  const free = [];
+  for (let y = 0; y < BOARD_SIZE; y++) {
+    for (let x = 0; x < BOARD_SIZE; x++) {
+      if (!hits.has(`${x},${y}`)) free.push([x, y]);
+    }
+  }
+  if (free.length === 0) return null;
+  return free[Math.floor(Math.random() * free.length)];
+}
+
+function scheduleAIShot(room) {
+  if (!room.aiSide || room.aiTimer) return;
+  if (!room.started || room.gameOver || room.turn !== room.aiSide) return;
+
+  room.aiTimer = setTimeout(() => {
+    room.aiTimer = null;
+    // The room may have been torn down while the computer was "thinking".
+    if (rooms.get(room.code) !== room) return;
+    if (!room.started || room.gameOver || room.turn !== room.aiSide) return;
+
+    const shot = aiPickTarget(room);
+    if (!shot) return;
+    const [x, y] = shot;
+    const target = otherSide(room.aiSide);
+    const result = resolveShot(room, room.aiSide, x, y);
+
+    if (result.sunk) {
+      room.aiQueue = [];
+    } else if (result.hit) {
+      const neighbours = [[x + 1, y], [x - 1, y], [x, y + 1], [x, y - 1]]
+        .filter(([nx, ny]) => nx >= 0 && nx < BOARD_SIZE && ny >= 0 && ny < BOARD_SIZE && !room.hits[target].has(`${nx},${ny}`));
+      for (let i = neighbours.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [neighbours[i], neighbours[j]] = [neighbours[j], neighbours[i]];
+      }
+      room.aiQueue.push(...neighbours);
+    }
+  }, AI_SHOT_DELAY_MS);
+}
+
 function maybeStartGame(room) {
   if (room.started) return;
   if (!room.ready.A || !room.ready.B) return;
   room.started = true;
   room.turn = 'A';
   broadcastRoom(room, { type: 'start', turn: room.turn, turnSeat: room.fireSeat[room.turn] });
+  scheduleAIShot(room);
 }
+
+const HEARTBEAT_MS = 30000;
+const ROOM_IDLE_MS = 2 * 60 * 60 * 1000;
+
+function dropRoom(code) {
+  const room = rooms.get(code);
+  if (!room) return;
+  if (room.aiTimer) clearTimeout(room.aiTimer);
+  room.aiTimer = null;
+  rooms.delete(code);
+}
+
+// A phone that loses signal leaves a half-open socket: no 'close' fires, so the room
+// (and its fleets) would sit in memory forever. Ping every client and drop the ones
+// that stop answering, then sweep rooms nobody has touched in hours.
+const heartbeat = setInterval(() => {
+  wss.clients.forEach(ws => {
+    if (ws.isAlive === false) {
+      ws.terminate();
+      return;
+    }
+    ws.isAlive = false;
+    ws.ping();
+  });
+
+  const now = Date.now();
+  rooms.forEach((room, code) => {
+    const hasPlayers = [...room.seats.A, ...room.seats.B].some(Boolean);
+    if (!hasPlayers || now - room.lastActivity > ROOM_IDLE_MS) dropRoom(code);
+  });
+}, HEARTBEAT_MS);
+heartbeat.unref();
 
 wss.on('connection', (ws) => {
   ws.roomCode = null;
   ws.side = null;
   ws.seatIndex = null;
+  ws.isAlive = true;
+  ws.on('pong', () => { ws.isAlive = true; });
 
   ws.on('message', (raw) => {
+    ws.isAlive = true;
     let msg;
     try {
       msg = JSON.parse(raw);
@@ -234,10 +434,13 @@ wss.on('connection', (ws) => {
       const { seatsA, seatsB, aiSide } = seatsConfigForMode(msg.mode);
       const code = makeRoomCode();
       const room = {
+        code,
         mode: msg.mode,
         seatsA,
         seatsB,
         aiSide,
+        aiQueue: [],
+        aiTimer: null,
         seats: { A: new Array(seatsA).fill(null), B: new Array(seatsB).fill(null) },
         ships: { A: null, B: null },
         shipsPartial: { A: [], B: [] },
@@ -247,6 +450,9 @@ wss.on('connection', (ws) => {
         ready: { A: aiSide === 'A', B: aiSide === 'B' },
         turn: 'A',
         started: false,
+        gameOver: false,
+        winnerSide: null,
+        lastActivity: Date.now(),
       };
       if (aiSide) room.ships[aiSide] = randomAIShips();
       room.seats.A[0] = ws;
@@ -267,7 +473,14 @@ wss.on('connection', (ws) => {
       }
       let side = null;
       let seatIndex = -1;
-      if (room.seats.A.includes(null)) {
+      // A reconnecting player asks for the seat they had. Taking any free seat would
+      // otherwise drop them onto the opposing side and hand them a foreign board.
+      const wantSide = msg.wantSide === 'A' || msg.wantSide === 'B' ? msg.wantSide : null;
+      const wantSeat = Number.isInteger(msg.wantSeat) ? msg.wantSeat : null;
+      if (wantSide && wantSeat !== null && room.seats[wantSide][wantSeat] === null) {
+        side = wantSide;
+        seatIndex = wantSeat;
+      } else if (room.seats.A.includes(null)) {
         side = 'A';
         seatIndex = room.seats.A.indexOf(null);
       } else if (room.seats.B.includes(null)) {
@@ -279,17 +492,31 @@ wss.on('connection', (ws) => {
         return;
       }
       room.seats[side][seatIndex] = ws;
+      room.lastActivity = Date.now();
       ws.roomCode = msg.code;
       ws.side = side;
       ws.seatIndex = seatIndex;
       const { filledA, filledB } = seatCounts(room);
-      send(ws, { type: 'joined', code: msg.code, mode: room.mode, side, seatIndex, isLeader: seatIndex === 0, seatsA: room.seatsA, seatsB: room.seatsB, filledA, filledB });
+      send(ws, {
+        type: 'joined',
+        code: msg.code,
+        mode: room.mode,
+        side,
+        seatIndex,
+        isLeader: seatIndex === 0,
+        seatsA: room.seatsA,
+        seatsB: room.seatsB,
+        filledA,
+        filledB,
+        state: resumeState(room, side),
+      });
       broadcastRoom(room, { type: 'seat_update', filledA, filledB, seatsA: room.seatsA, seatsB: room.seatsB });
       return;
     }
 
     const room = rooms.get(ws.roomCode);
     if (!room) return;
+    room.lastActivity = Date.now();
     const mySide = ws.side;
 
     // Bulk placement: used ONLY by sides with exactly 1 human seat (1v1, 1vAI's human side).
@@ -352,55 +579,16 @@ wss.on('connection', (ws) => {
     }
 
     if (msg.type === 'fire') {
-      if (!room.started) return;
+      if (!room.started || room.gameOver) return;
       if (room.turn !== mySide) return;
       const seatsForMySide = mySide === 'A' ? room.seatsA : room.seatsB;
       if (seatsForMySide === 2 && ws.seatIndex !== room.fireSeat[mySide]) return;
-      const target = otherSide(mySide);
       const { x, y } = msg;
+      if (!Number.isInteger(x) || !Number.isInteger(y)) return;
       if (x < 0 || x >= BOARD_SIZE || y < 0 || y >= BOARD_SIZE) return;
+      if (room.hits[otherSide(mySide)].has(`${x},${y}`)) return;
 
-      const key = `${x},${y}`;
-      if (room.hits[target].has(key)) return;
-
-      room.hits[target].add(key);
-      const targetShips = room.ships[target];
-      const hitShip = targetShips.find(ship => ship.cells.some(([sx, sy]) => sx === x && sy === y));
-      const isHit = !!hitShip;
-      let sunk = false;
-      if (isHit) {
-        sunk = hitShip.cells.every(([sx, sy]) => room.hits[target].has(`${sx},${sy}`));
-      }
-
-      const allSunk = checkAllSunk(targetShips, room.hits[target]);
-      if (seatsForMySide === 2) room.fireSeat[mySide] = 1 - room.fireSeat[mySide];
-      if (!allSunk) room.turn = target;
-
-      let autoMissCells = [];
-      if (sunk) {
-        surroundingCells(hitShip.cells).forEach(([sx, sy]) => {
-          const k = `${sx},${sy}`;
-          if (!room.hits[target].has(k)) {
-            room.hits[target].add(k);
-            autoMissCells.push([sx, sy]);
-          }
-        });
-      }
-
-      const resultMsg = {
-        type: 'fire_result',
-        shooterSide: mySide,
-        x, y,
-        hit: isHit,
-        sunk,
-        sunkCells: sunk ? hitShip.cells : null,
-        autoMissCells,
-        gameOver: allSunk,
-        winnerSide: allSunk ? mySide : null,
-        nextTurn: room.turn,
-        nextTurnSeat: room.fireSeat[room.turn],
-      };
-      broadcastRoom(room, resultMsg);
+      resolveShot(room, mySide, x, y);
       return;
     }
   });
@@ -415,7 +603,7 @@ wss.on('connection', (ws) => {
     // player can rejoin with the same room code. Only drop the room once nobody is left.
     const stillConnected = [...room.seats.A, ...room.seats.B].some(Boolean);
     if (!stillConnected) {
-      rooms.delete(ws.roomCode);
+      dropRoom(ws.roomCode);
       return;
     }
     broadcastRoom(room, { type: 'opponent_left' });

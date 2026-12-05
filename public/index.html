@@ -23,6 +23,22 @@
 
 <div id="screen-lobby" class="screen">
   <h1>Statki</h1>
+  <div class="hero-sea" aria-hidden="true">
+    <svg viewBox="0 0 320 60">
+      <!-- kadlub niszczyciela, dziob po prawej -->
+      <path class="hero-hull" d="M72 34 H232 L252 26 L248 40 Q245 44 236 44 H84 Q74 44 72 38 Z" />
+      <!-- nadbudowka, komin i wieze -->
+      <path class="hero-hull" d="M134 34 h32 l-4 -12 h-24 z" />
+      <path class="hero-hull" d="M174 34 h15 l-3 -14 h-9 z" />
+      <path class="hero-hull" d="M196 34 h22 l-4 -7 h-14 z" />
+      <path class="hero-hull" d="M96 34 h22 l-4 -7 h-14 z" />
+      <path class="hero-mast" d="M150 22 V6 M143 12 H157" />
+      <path class="hero-mast" d="M207 27 L224 21 M107 27 L92 21" />
+      <!-- woda -->
+      <path class="hero-water" d="M10 50 q15 -5 30 0 t30 0 t30 0 t30 0 t30 0 t30 0 t30 0 t30 0 t30 0 t30 0" />
+      <path class="hero-water" d="M26 57 q17 -4 34 0 t34 0 t34 0 t34 0 t34 0 t34 0 t34 0" opacity="0.5" />
+    </svg>
+  </div>
   <button id="btn-create">Zagraj online (2 urzadzenia)</button>
   <div class="divider">albo</div>
   <input id="input-code" placeholder="Kod pokoju" maxlength="4" autocapitalize="characters" />

@@ -67,6 +67,12 @@ function showScreen(name) {
 }
 
 document.getElementById('btn-back-menu').onclick = () => {
+  onlineSession = null;
+  onlineGameStarted = false;
+  onlineMatchOver = false;
+  onlineLobbyDone = false;
+  onlineOwnShips = null;
+  cancelReconnect();
   if (ws) {
     try { ws.close(); } catch (e) { /* ignore */ }
     ws = null;
@@ -79,10 +85,9 @@ function colLetter(x) {
   return String.fromCharCode(65 + x);
 }
 
-function symbolForState(state) {
-  if (state === 'hit') return '✕';
-  if (state === 'miss') return '•';
-  if (state === 'sunk') return '☒';
+// Pudlo, trafienie i wrak rysuje CSS na podstawie klasy pola (.miss/.hit/.sunk).
+// Wczesniej byly to znaki tekstowe, ktore na planszy wygladaly jak literowki.
+function symbolForState() {
   return '';
 }
 
@@ -273,9 +278,34 @@ function shipCenterPercent(cells) {
 // ---------- Ship graphics ----------
 
 function shipSVGMarkup(size, horizontal) {
+  if (size === 1) {
+    return `<svg viewBox="0 0 40 40" class="ship-svg" preserveAspectRatio="none">
+      <polygon points="7,20 16,8 24,8 33,20 24,32 16,32" class="ship-hull" />
+      <polygon points="7,20 33,20 24,32 16,32" class="ship-hull-shade" />
+      <polygon points="13,20 19,13 22,13 28,20 22,27 19,27" class="ship-deck" />
+      <line x1="20" y1="19" x2="20" y2="10" class="ship-gun-barrel" />
+      <circle cx="20" cy="20" r="4.5" class="ship-turret" />
+      <circle cx="20" cy="10" r="1.6" class="ship-gun-muzzle" />
+    </svg>`;
+  }
   const len = size * 40;
   const w = horizontal ? len : 40;
   const h = horizontal ? 40 : len;
+
+  // Ksztalt opisujemy raz: (a) biegnie wzdluz kadluba, (b) w poprzek.
+  const pt = (a, b) => (horizontal ? `${a},${b}` : `${b},${a}`);
+  const rect = (a, aLen, b, bLen) => (horizontal
+    ? `x="${a}" y="${b}" width="${aLen}" height="${bLen}"`
+    : `x="${b}" y="${a}" width="${bLen}" height="${aLen}"`);
+
+  const hull = [pt(4, 20), pt(15, 7), pt(len - 17, 7), pt(len - 4, 20), pt(len - 17, 33), pt(15, 33)].join(' ');
+  const belowWaterline = [pt(4, 20), pt(len - 4, 20), pt(len - 17, 33), pt(15, 33)].join(' ');
+  const deck = [pt(13, 20), pt(20, 12), pt(len - 22, 12), pt(len - 13, 20), pt(len - 22, 28), pt(20, 28)].join(' ');
+
+  const mid = len / 2;
+  const bridge = `<rect ${rect(mid - 7, 14, 13, 14)} rx="3" class="ship-bridge" />`;
+  const funnel = size > 2 ? `<rect ${rect(mid + 9, 6, 15, 10)} rx="2" class="ship-bridge" />` : '';
+
   const turretCount = size - 1;
   let turrets = '';
   for (let i = 0; i < turretCount; i++) {
@@ -285,21 +315,24 @@ function shipSVGMarkup(size, horizontal) {
     const gunX = horizontal ? cx : cx - 9;
     const gunY = horizontal ? cy - 9 : cy;
     turrets += `<line x1="${cx}" y1="${cy}" x2="${gunX}" y2="${gunY}" class="ship-gun-barrel" />`;
-    turrets += `<circle cx="${gunX}" cy="${gunY}" r="1.3" class="ship-gun-muzzle" />`;
-    turrets += `<circle cx="${cx}" cy="${cy}" r="5" class="ship-turret" />`;
+    turrets += `<circle cx="${gunX}" cy="${gunY}" r="1.6" class="ship-gun-muzzle" />`;
+    turrets += `<circle cx="${cx}" cy="${cy}" r="4.5" class="ship-turret" />`;
   }
-  const hullPoints = horizontal
-    ? `4,20 14,6 ${len - 14},6 ${len - 4},20 ${len - 14},34 14,34`
-    : `20,4 34,14 34,${len - 14} 20,${len - 4} 6,${len - 14} 6,14`;
+
   const deckLine = horizontal
-    ? `<line x1="10" y1="20" x2="${len - 10}" y2="20" class="ship-deck-line" />`
-    : `<line x1="20" y1="10" x2="20" y2="${len - 10}" class="ship-deck-line" />`;
+    ? `<line x1="12" y1="20" x2="${len - 12}" y2="20" class="ship-deck-line" />`
+    : `<line x1="20" y1="12" x2="20" y2="${len - 12}" class="ship-deck-line" />`;
   const bowTip = horizontal
-    ? `<circle cx="${len - 6}" cy="20" r="3" class="ship-bow" />`
-    : `<circle cx="20" cy="6" r="3" class="ship-bow" />`;
+    ? `<circle cx="${len - 7}" cy="20" r="2.6" class="ship-bow" />`
+    : `<circle cx="20" cy="7" r="2.6" class="ship-bow" />`;
+
   return `<svg viewBox="0 0 ${w} ${h}" class="ship-svg" preserveAspectRatio="none">
-    <polygon points="${hullPoints}" class="ship-hull" />
+    <polygon points="${hull}" class="ship-hull" />
+    <polygon points="${belowWaterline}" class="ship-hull-shade" />
+    <polygon points="${deck}" class="ship-deck" />
     ${deckLine}
+    ${bridge}
+    ${funnel}
     ${turrets}
     ${bowTip}
   </svg>`;
@@ -320,7 +353,7 @@ function renderShipOverlays(gridEl, ships, isSunkFn) {
       el.style.width = `${cellPct()}%`;
       el.style.height = `${cellPct()}%`;
       el.style.animationDelay = `${(Math.random() * -3).toFixed(2)}s`;
-      el.innerHTML = '<div class="ship-single-dot"><div class="ship-single-barrel"></div></div>';
+      el.innerHTML = shipSVGMarkup(1, true);
       gridEl.appendChild(el);
     } else if (isStraightLine(cells)) {
       const xs = cells.map(c => c[0]), ys = cells.map(c => c[1]);
@@ -957,6 +990,15 @@ let onlineSeatsB = 1;
 let onlineTeamShips = [];
 const onlineHits = { A: {}, B: {} };
 const onlineSunkShips = { A: [], B: [] };
+// Remembered so a dropped connection can quietly slip back into the same seat.
+let onlineSession = null;
+let onlineGameStarted = false;
+let onlineMatchOver = false;
+let reconnectAttempts = 0;
+let reconnectTimer = null;
+// True once this client has left the lobby (placement or a running match), so late
+// seat updates cannot yank it back to the start.
+let onlineLobbyDone = false;
 
 function onlineSeatsForSide(s) {
   return s === 'A' ? onlineSeatsA : onlineSeatsB;
@@ -998,9 +1040,56 @@ function connect() {
   ws.addEventListener('close', () => {
     clearInterval(keepaliveTimer);
     keepaliveTimer = null;
+    if (onlineSession && !onlineMatchOver) {
+      scheduleReconnect();
+      return;
+    }
     showOnlineStatus('Polaczenie przerwane. Wroc do menu i dolacz ponownie tym samym kodem.');
   });
 }
+
+const RECONNECT_DELAYS = [1000, 2000, 4000, 8000, 8000, 8000];
+
+function cancelReconnect() {
+  clearTimeout(reconnectTimer);
+  reconnectTimer = null;
+  reconnectAttempts = 0;
+}
+
+// Screen lock, an app switch or a lift ride kills the socket mid-match. The room keeps
+// the seat open, so reopen the socket and ask for that exact seat back.
+function scheduleReconnect() {
+  if (reconnectTimer || !onlineSession) return;
+  if (reconnectAttempts >= RECONNECT_DELAYS.length) {
+    showOnlineStatus('Nie udalo sie wznowic gry. Wroc do menu i dolacz ponownie tym samym kodem.');
+    return;
+  }
+  const delay = RECONNECT_DELAYS[reconnectAttempts];
+  reconnectAttempts++;
+  showOnlineStatus(`Utracono polaczenie. Wznawiam gre... (proba ${reconnectAttempts})`);
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    if (!onlineSession) return;
+    connect();
+    ws.addEventListener('open', () => {
+      ws.send(JSON.stringify({
+        type: 'join',
+        code: onlineSession.code,
+        wantSide: onlineSession.side,
+        wantSeat: onlineSession.seatIndex,
+      }));
+    }, { once: true });
+  }, delay);
+}
+
+// Phones freeze timers in the background, so the retry above may never have fired.
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible') return;
+  if (!onlineSession || onlineMatchOver) return;
+  if (ws && ws.readyState === WebSocket.OPEN) return;
+  cancelReconnect();
+  scheduleReconnect();
+});
 
 function handleMessage(msg) {
   switch (msg.type) {
@@ -1008,6 +1097,10 @@ function handleMessage(msg) {
       mySide = 'A';
       mySeatIndex = 0;
       isLeader = true;
+      onlineSession = { code: msg.code, side: 'A', seatIndex: 0 };
+      onlineGameStarted = false;
+      onlineMatchOver = false;
+      onlineLobbyDone = false;
       onlineSeatsA = msg.seatsA;
       onlineSeatsB = msg.seatsB;
       document.getElementById('room-code').textContent = msg.code;
@@ -1020,7 +1113,11 @@ function handleMessage(msg) {
       isLeader = msg.isLeader;
       onlineSeatsA = msg.seatsA;
       onlineSeatsB = msg.seatsB;
-      if (msg.filledA === msg.seatsA && msg.filledB === msg.seatsB) {
+      onlineSession = { code: msg.code, side: msg.side, seatIndex: msg.seatIndex };
+      cancelReconnect();
+      if (msg.state) {
+        restoreOnlineState(msg.state);
+      } else if (msg.filledA === msg.seatsA && msg.filledB === msg.seatsB) {
         proceedToOnlinePlacement();
       } else {
         document.getElementById('room-code').textContent = '----';
@@ -1029,6 +1126,10 @@ function handleMessage(msg) {
       }
       break;
     case 'seat_update':
+      // A player coming back refills a seat, which used to look exactly like the room
+      // filling up for the first time - and restarted placement for everybody else,
+      // wiping the ships they had already put down.
+      if (onlineLobbyDone) break;
       if (msg.filledA === msg.seatsA && msg.filledB === msg.seatsB) {
         proceedToOnlinePlacement();
       } else {
@@ -1038,6 +1139,11 @@ function handleMessage(msg) {
     case 'pong':
       break;
     case 'error':
+      // The room is gone (or full) - stop hammering it with rejoin attempts.
+      if (reconnectAttempts > 0) {
+        onlineSession = null;
+        cancelReconnect();
+      }
       showOnlineStatus(msg.message);
       break;
     case 'side_ready':
@@ -1052,12 +1158,15 @@ function handleMessage(msg) {
       if (msg.side === mySide) handleTeamShipPlaced(msg);
       break;
     case 'start':
+      onlineGameStarted = true;
+      onlineMatchOver = false;
       onlineTurn = msg.turn;
       onlineTurnSeat = msg.turnSeat || 0;
       myOnlineTurn = onlineTurn === mySide && (onlineSeatsForSide(mySide) < 2 || onlineTurnSeat === mySeatIndex);
       startOnlineSideGame();
       break;
     case 'fire_result':
+      if (msg.gameOver) onlineMatchOver = true;
       applyOnlineSideFireResult(msg);
       break;
     case 'opponent_left':
@@ -1073,6 +1182,7 @@ function updateOnlineWaitingHint(msg) {
 }
 
 function proceedToOnlinePlacement() {
+  onlineLobbyDone = true;
   onlineTeamShips = [];
   if (onlineSeatsForSide(mySide) < 2) {
     if (isLeader) {
@@ -1151,6 +1261,58 @@ document.getElementById('btn-join').onclick = () => {
   connect();
   ws.onopen = () => ws.send(JSON.stringify({ type: 'join', code }));
 };
+
+// Puts a returning player back exactly where they were: mid-match with both boards,
+// mid-placement with the ships their team already put down, or waiting for the others.
+function restoreOnlineState(state) {
+  onlineLobbyDone = true;
+  onlineGameStarted = !!state.started;
+  onlineMatchOver = !!state.gameOver;
+  onlineOwnShips = state.ownShips || null;
+  onlineHits.A = (state.boards && state.boards.A.cells) || {};
+  onlineHits.B = (state.boards && state.boards.B.cells) || {};
+  onlineSunkShips.A = (state.boards && state.boards.A.sunkShips) || [];
+  onlineSunkShips.B = (state.boards && state.boards.B.sunkShips) || [];
+
+  if (state.started) {
+    onlineTurn = state.turn;
+    onlineTurnSeat = state.turnSeat || 0;
+    myOnlineTurn = !state.gameOver && onlineTurn === mySide
+      && (onlineSeatsForSide(mySide) < 2 || onlineTurnSeat === mySeatIndex);
+
+    showScreen('game');
+    document.getElementById('enemy-board-title').textContent = 'Przeciwnicy';
+    document.getElementById('own-board-title').textContent = 'Wy';
+    const gm = document.getElementById('game-message');
+    gm.classList.toggle('game-over-banner', !!state.gameOver);
+    if (state.gameOver) {
+      gm.textContent = state.winnerSide === mySide
+        ? 'ZWYCIEZCA: Wy! Cala flota przeciwnikow zatopiona.'
+        : 'ZWYCIEZCA: Przeciwnicy! Wasza flota zostala zatopiona.';
+    } else {
+      gm.textContent = 'Wracasz do gry.';
+    }
+    renderOnlineSideBoards();
+    if (state.gameOver) {
+      document.getElementById('turn-indicator').textContent = 'Koniec gry.';
+    } else {
+      updateOnlineTurnIndicator();
+    }
+    return;
+  }
+
+  if (state.teamPlacement) {
+    onlineTeamShips = state.teamShips || [];
+    if (state.activeSeatIndex === mySeatIndex) {
+      startOnlineTeamShipTurn();
+    } else {
+      showWaitingForTeam('Kolej partnera', `Partner stawia statek ${state.shipsPlaced + 1}/${state.totalShips}. Czekaj na swoja kolej...`);
+    }
+    return;
+  }
+
+  showWaitingForTeam('Flota gotowa', 'Wasza flota jest gotowa. Czekamy na przeciwnikow...');
+}
 
 function startOnlineSideGame() {
   showScreen('game');
